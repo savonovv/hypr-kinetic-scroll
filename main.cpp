@@ -7,6 +7,7 @@
 #include <hyprland/src/config/values/types/FloatValue.hpp>
 #include <hyprland/src/config/values/types/IntValue.hpp>
 #include <hyprland/src/config/values/types/StringValue.hpp>
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -20,11 +21,20 @@ static Hyprutils::Signal::CHyprSignalListener g_pAxisCallback;
 static Hyprutils::Signal::CHyprSignalListener g_pButtonCallback;
 static Hyprutils::Signal::CHyprSignalListener g_pWindowCallback;
 static Hyprutils::Signal::CHyprSignalListener g_pConfigReloadCallback;
-static std::vector<Hyprutils::Signal::CHyprSignalListener> g_pTouchpadCallbacks;
+static void registerTouchpadCallbacks();
 
-static void onMouseAxis(const IPointer::SAxisEvent& e, Event::SCallbackInfo& /*info*/) {
+static void onMouseAxis(const IPointer::SAxisEvent& e, Event::SCallbackInfo& info) {
     if (!g_pKineticState)
         return;
+
+    // Another plugin (for example the gloview overview) already consumed this scroll.
+    // Do not build momentum from it, or the decay timer would scroll the focused
+    // window underneath.
+    if (info.cancelled)
+        return;
+
+    // A device that appeared after init (replug, resume) gets its listeners here.
+    registerTouchpadCallbacks();
 
     auto event = e;
     g_pKineticState->onAxis(event);
@@ -161,20 +171,43 @@ static void registerConfigValues() {
     HyprlandAPI::addConfigValueV2(PHANDLE, makeShared<CIntValue>("plugin:kinetic-scroll:stop_on_focus", "Stop inertia on focus change", 0));
 }
 
+struct STouchpadListeners {
+    uintptr_t                        key = 0;
+    WP<IPointer>                     ref;
+    std::vector<Hyprutils::Signal::CHyprSignalListener> listeners;
+};
+
+static std::vector<STouchpadListeners> g_pTouchpadCallbacks;
+
+// Attach to every touchpad that has no listeners yet. Devices are re-created
+// on unplug/resume, so attaching once at plugin init misses every later one
+// (savonovv/hypr-kinetic-scroll#25). Called at init and on each touchpad axis
+// event, which is the first moment a new device proves it is a touchpad.
 static void registerTouchpadCallbacks() {
+    std::erase_if(g_pTouchpadCallbacks, [](const auto& entry) { return entry.ref.expired(); });
+
+    if (!g_pInputManager)
+        return;
+
     for (const auto& pointer : g_pInputManager->m_pointers) {
         if (!pointer || !pointer->m_isTouchpad)
             continue;
+        if (std::ranges::any_of(g_pTouchpadCallbacks, [&](const auto& entry) { return entry.key == reinterpret_cast<uintptr_t>(pointer.get()); }))
+            continue;
 
-        g_pTouchpadCallbacks.emplace_back(pointer->m_pointerEvents.frame.listen([] {
+        auto& entry = g_pTouchpadCallbacks.emplace_back();
+        entry.key   = reinterpret_cast<uintptr_t>(pointer.get());
+        entry.ref   = pointer;
+
+        entry.listeners.emplace_back(pointer->m_pointerEvents.frame.listen([] {
             if (g_pKineticState)
                 g_pKineticState->onPointerFrame();
         }));
-        g_pTouchpadCallbacks.emplace_back(pointer->m_pointerEvents.motion.listen([](const IPointer::SMotionEvent&) {
+        entry.listeners.emplace_back(pointer->m_pointerEvents.motion.listen([](const IPointer::SMotionEvent&) {
             if (g_pKineticState)
                 g_pKineticState->onTouchpadContact();
         }));
-        g_pTouchpadCallbacks.emplace_back(pointer->m_pointerEvents.holdBegin.listen([](const IPointer::SHoldBeginEvent&) {
+        entry.listeners.emplace_back(pointer->m_pointerEvents.holdBegin.listen([](const IPointer::SHoldBeginEvent&) {
             if (g_pKineticState)
                 g_pKineticState->onTouchpadContact();
         }));
